@@ -79,6 +79,13 @@ if page == "Executive":
     with right:
         st.subheader("Value at risk by type")
         st.bar_chart(vw.value_by_type(al))
+    st.subheader("Items behind each category")
+    st.dataframe(vw.category_summary(al), hide_index=True)
+    cats = list(vw.category_summary(al).category) + sorted(set(vw.add_keys(al[al.type.isin(vw.INFO_TYPES)]).type_label))
+    cat = st.selectbox("Open a category to see every item", cats)
+    detail = vw.items_in_category(al, cat)
+    st.caption(f"{len(detail)} alerts in {cat}")
+    st.dataframe(detail, hide_index=True)
     st.subheader("Excess and obsolete stock")
     st.bar_chart(vw.eo_breakdown(res))
     st.caption("Value at risk is the expected shortfall at cost for stockouts, and the stock value involved for the other alert types.")
