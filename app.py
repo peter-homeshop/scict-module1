@@ -48,7 +48,9 @@ if missing:
     st.stop()
 cfg = st.session_state["cfg"]
 res = analyse(file_bytes, json.dumps(cfg))
-al = res["alerts"]; k = vw.kpi_dict(res)
+al = res["alerts"].copy(); k = vw.kpi_dict(res)
+desc = res["classification"].set_index("item_code").description
+al.insert(al.columns.get_loc("item_code") + 1, "description", al.item_code.map(desc))
 n_err = int((issues.severity == "error").sum()) if len(issues) else 0
 if n_err: st.warning(f"The data has {n_err} validation errors (data-quality score {score}). Results may be affected; see the Data quality view.")
 
@@ -72,7 +74,8 @@ if page == "Executive":
     left, right = st.columns(2)
     with left:
         st.subheader("Alerts by type and severity")
-        st.bar_chart(vw.alerts_by_type(al))
+        by_type = vw.alerts_by_type(al)
+        st.bar_chart(by_type, color=[vw.SEV_COLORS[c] for c in by_type.columns])
     with right:
         st.subheader("Value at risk by type")
         st.bar_chart(vw.value_by_type(al))
@@ -94,13 +97,14 @@ elif page == "Planning":
         st.dataframe(tbl, hide_index=True)
         so = al[al.type == "stockout_risk"]
         if len(so):
-            pick = st.selectbox("Explain an alert", [f"{r.item_code} at {r.node_id} ({r.severity})" for r in so.itertuples()])
-            row = so.iloc[[f"{r.item_code} at {r.node_id} ({r.severity})" for r in so.itertuples()].index(pick)]
+            labels = [f"{r.item_code} {r.description} at {r.node_id} ({r.severity})" for r in so.itertuples()]
+            pick = st.selectbox("Explain an alert", labels)
+            row = so.iloc[labels.index(pick)]
             st.write(row.why); st.write("Recommended action: " + row.recommended_action + ". Owner: " + row.owner)
     with t2:
         st.subheader("Reorder point and max level checks")
         p = al[al.type.isin(["reorder_point_low", "max_level_high"])]
-        st.dataframe(vw.add_keys(p)[["severity", "type_label", "item_code", "node_id", "why", "recommended_action"]], hide_index=True)
+        st.dataframe(vw.add_keys(p)[["severity", "type_label", "item_code", "description", "node_id", "why", "recommended_action"]], hide_index=True)
         st.caption("Recommended values from forecast-based safety stock arrive with the forecasting step.")
     with t3:
         st.subheader("ABC-XYZ matrix (number of items)")
@@ -111,15 +115,17 @@ elif page == "Planning":
         st.dataframe(show[["item_code", "description", "inventory_class", "annual_value", "abc", "xyz", "cv_monthly", "demand_pattern"]], hide_index=True)
     with t4:
         st.subheader("Overdue purchase orders")
-        st.dataframe(vw.add_keys(al[al.type == "overdue_po"])[["severity", "item_code", "node_id", "value_at_risk", "why"]], hide_index=True)
+        st.dataframe(vw.add_keys(al[al.type == "overdue_po"])[["severity", "item_code", "description", "node_id", "value_at_risk", "why"]], hide_index=True)
         st.subheader("Stock in transit")
-        st.dataframe(vw.add_keys(al[al.type == "in_transit"])[["item_code", "node_id", "value_at_risk", "why"]], hide_index=True)
+        st.dataframe(vw.add_keys(al[al.type == "in_transit"])[["item_code", "description", "node_id", "value_at_risk", "why"]], hide_index=True)
     with t5:
         st.subheader("Expiry risk by lot")
-        ex = res["expiry_risk"]
+        ex = res["expiry_risk"].copy()
+        ex.insert(1, "description", ex.item_code.map(desc))
         st.dataframe(ex, hide_index=True)
         st.subheader("FIFO / FEFO breaches")
         rb = res["rotation_breaches"].copy(); rb["example"] = rb.example.astype(str)
+        rb.insert(1, "description", rb.item_code.map(desc))
         st.dataframe(rb, hide_index=True)
 
 # ---------------------------------------------------------------- Finance
@@ -164,11 +170,11 @@ elif page == "Alert centre":
     f = vw.filter_alerts(a_all, sev, types, owners, nodes, text)
     f = f[f.status.isin(stat)] if stat else f
     st.caption(f"{len(f)} alerts shown of {len(a_all)}")
-    st.dataframe(f[["alert_id", "severity", "type_label", "item_code", "node_id", "value_at_risk", "owner", "status", "why"]], hide_index=True)
+    st.dataframe(f[["alert_id", "severity", "type_label", "item_code", "description", "node_id", "value_at_risk", "owner", "status", "why"]], hide_index=True)
     st.download_button("Download shown alerts (CSV)", f.drop(columns=["alert_key"]).to_csv(index=False).encode("utf-8"), "scict_alerts.csv", "text/csv")
     if len(f):
         st.subheader("Work an alert")
-        labels = [f"{r.alert_id}: {r.type_label}, {r.item_code} at {r.node_id}" for r in f.itertuples()]
+        labels = [f"{r.alert_id}: {r.type_label}, {r.item_code} {r.description} at {r.node_id}" for r in f.itertuples()]
         pick = st.selectbox("Alert", labels)
         r = f.iloc[labels.index(pick)]
         st.write(r.why); st.write("Recommended action: " + r.recommended_action + ". Owner: " + r.owner)
