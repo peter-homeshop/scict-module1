@@ -90,3 +90,20 @@ def ageing_totals(res):
 def eo_breakdown(res):
     k = kpi_dict(res)
     return pd.Series({"Dead stock": k["Dead stock value"], "Overstock excess": k["Overstock excess value"], "Expired or expiring": k["Expired or expiring value"]})
+
+def category_summary(alerts, max_items=8):
+    """One row per alert category, with the item codes involved (largest value first)."""
+    a = add_keys(alerts[~alerts.type.isin(INFO_TYPES)])
+    rows = []
+    for lab, g in a.groupby("type_label"):
+        g = g.sort_values("value_at_risk", ascending=False)
+        items = list(dict.fromkeys(g.item_code))
+        txt = ", ".join(items[:max_items]) + (f" +{len(items) - max_items} more" if len(items) > max_items else "")
+        rows.append(dict(category=lab, alerts=len(g), items=len(items), value_at_risk=round(float(g.value_at_risk.sum())), item_codes=txt))
+    return pd.DataFrame(rows).sort_values("value_at_risk", ascending=False).reset_index(drop=True)
+
+def items_in_category(alerts, label):
+    a = add_keys(alerts)
+    a = a[a.type_label == label].copy()
+    a["_r"] = a.severity.map({s: i for i, s in enumerate(SEV)})
+    return a.sort_values(["_r", "value_at_risk"], ascending=[True, False])[["severity", "item_code", "description", "node_id", "value_at_risk", "why"]]
