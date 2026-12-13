@@ -32,7 +32,9 @@ def health_score(alerts):
 def top_risks(alerts, n=10):
     a = add_keys(alerts[~alerts.type.isin(INFO_TYPES)])
     a["_r"] = a.severity.map({s: i for i, s in enumerate(SEV)})
-    return a.sort_values(["_r", "value_at_risk"], ascending=[True, False]).head(n)[["alert_id", "severity", "type_label", "item_code", "node_id", "value_at_risk", "why"]]
+    return a.sort_values(["_r", "value_at_risk"], ascending=[True, False]).head(n)[["alert_id", "severity", "type_label", "item_code", "description", "node_id", "value_at_risk", "why"]]
+
+SEV_COLORS = {"critical": "#d62728", "high": "#ff7f0e", "medium": "#f2c200", "low": "#9e9e9e"}
 
 def alerts_by_type(alerts):
     a = add_keys(alerts[~alerts.type.isin(INFO_TYPES)])
