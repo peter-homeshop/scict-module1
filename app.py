@@ -4,6 +4,8 @@ import pandas as pd
 import streamlit as st
 import scict_engine as eng
 import scict_views as vw
+import scict_forecast as fc
+import scict_briefing as fb
 
 st.set_page_config(page_title="SCICT Inventory Intelligence", layout="wide")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -22,10 +24,15 @@ def check(file_bytes):
 def analyse(file_bytes, cfg_json):
     return eng.run(eng.load(io.BytesIO(file_bytes)), json.loads(cfg_json))
 
+@st.cache_data(show_spinner="Testing forecast methods...")
+def forecast(file_bytes, cfg_json):
+    res_ = analyse(file_bytes, cfg_json)
+    return fc.run_forecast(eng.load(io.BytesIO(file_bytes)), res_)
+
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("SCICT")
 st.sidebar.caption("Supply Chain Intelligence and Control Tower. Module 1: Inventory Intelligence. Prototype on synthetic data.")
-page = st.sidebar.radio("View", ["Executive", "Planning", "Finance", "Alert centre", "Data quality", "Settings"])
+page = st.sidebar.radio("View", ["Executive", "Planning", "Finance", "Daily briefing", "Alert centre", "Data quality", "Settings"])
 source = st.sidebar.radio("Data", ["Sample data", "Upload workbook"])
 file_bytes = None
 if source == "Sample data":
@@ -94,7 +101,7 @@ if page == "Executive":
 elif page == "Planning":
     st.title("Planning view")
     cov = res["cover"]
-    t1, t2, t3, t4, t5 = st.tabs(["Stockout risk", "Parameters", "Classification", "Supply and POs", "Expiry and rotation"])
+    t1, t2, t3, t4, t5, t6 = st.tabs(["Stockout risk", "Parameters", "Classification", "Supply and POs", "Expiry and rotation", "Forecast and safety stock"])
     with t1:
         c = st.columns(3)
         nodes = c[0].multiselect("Location", sorted(cov.node_id.unique()))
@@ -112,7 +119,7 @@ elif page == "Planning":
         st.subheader("Reorder point and max level checks")
         p = al[al.type.isin(["reorder_point_low", "max_level_high"])]
         st.dataframe(vw.add_keys(p)[["severity", "type_label", "item_code", "description", "node_id", "why", "recommended_action"]], hide_index=True)
-        st.caption("Recommended values from forecast-based safety stock arrive with the forecasting step.")
+        st.caption("Recommended values based on a demand forecast are on the Forecast and safety stock tab.")
     with t3:
         st.subheader("ABC-XYZ matrix (number of items)")
         st.dataframe(res["abc_xyz_matrix"], hide_index=True)
@@ -134,6 +141,31 @@ elif page == "Planning":
         rb = res["rotation_breaches"].copy(); rb["example"] = rb.example.astype(str)
         rb.insert(1, "description", rb.item_code.map(desc))
         st.dataframe(rb, hide_index=True)
+
+    with t6:
+        out = forecast(file_bytes, json.dumps(cfg)); sm = out["summary"]; rec = out["recommendations"]; fdf = out["forecasts"]
+        c = st.columns(4)
+        c[0].metric("Item-locations forecast", f"{sm['forecasted']} of {sm['item_locations']}", help="Items with no demand in the last 26 weeks are not forecast.")
+        c[1].metric("Forecast error (WAPE)", f"{sm['weighted_wape']:.0%}", help="Weekly absolute error as a share of demand, weighted by volume, over the last 12 weeks.")
+        c[2].metric("Safety stock to release", vw.money(sm["ss_released"]))
+        c[3].metric("Safety stock to add", vw.money(sm["ss_added"]))
+        c = st.columns(3)
+        c[0].metric("Reorder points to raise", sm["raise_rop"]); c[1].metric("Reorder points to lower", sm["lower_rop"]); c[2].metric("Max levels to lower", sm["lower_max"])
+        st.caption("For each item and location the tool tests seven forecast methods on the last 12 weeks, keeps the one with the smallest weekly error, and sets safety stock from that error and the service target. Recommendations are not applied automatically. The error is measured on the same weeks used to pick the method, so it is slightly optimistic.")
+        opts = ["Raise reorder point", "Lower reorder point", "Raise max level", "Lower max level", "No change"]
+        show = st.multiselect("Show recommendations", opts, default=opts[:4])
+        r2 = rec[rec.action.apply(lambda s: any(o in s for o in show))] if show else rec
+        cols = ["item_code", "description", "node_id", "lead_time_days", "forecast_per_day", "current_reorder_point", "recommended_reorder_point", "current_safety_stock", "recommended_safety_stock", "current_max", "recommended_max", "safety_stock_value_change", "action", "method"]
+        st.dataframe(r2.sort_values("safety_stock_value_change", key=abs, ascending=False)[cols], hide_index=True)
+        st.subheader("Forecast methods chosen")
+        st.bar_chart(fdf.method.value_counts())
+        if len(r2):
+            labels = [f"{r.item_code} {r.description} at {r.node_id}" for r in r2.itertuples()]
+            pick = st.selectbox("Look at one item: weekly demand and the backtest forecast", labels)
+            row = r2.iloc[labels.index(pick)]
+            d = out["detail"][f"{row.item_code}|{row.node_id}"].tail(26).reset_index(drop=True)
+            st.line_chart(d)
+            st.write(f"Method: {row.method}. Forecast {row.forecast_per_day} per day, weekly error {row.forecast_error_per_week}, service target {row.service_level_pct}%. Reorder point {row.current_reorder_point} now, {row.recommended_reorder_point} recommended.")
 
 # ---------------------------------------------------------------- Finance
 elif page == "Finance":
@@ -162,6 +194,36 @@ elif page == "Finance":
     st.dataframe(pv.sort_values("provision", ascending=False).head(15), hide_index=True)
     st.subheader("Excess and obsolete exposure")
     st.bar_chart(vw.eo_breakdown(res))
+
+# ---------------------------------------------------------------- Daily briefing
+elif page == "Daily briefing":
+    st.title("Daily briefing")
+    role = st.selectbox("Briefing for", fb.ROLES)
+    facts = fb.build_facts(res, al, forecast(file_bytes, json.dumps(cfg)), role)
+    text = fb.template_text(facts)
+    if "ai_text" not in st.session_state: st.session_state["ai_text"] = {}
+    try: api_key = st.secrets.get("ANTHROPIC_API_KEY")
+    except Exception: api_key = None
+    if api_key:
+        if st.button("Write this briefing with AI"):
+            try: model = st.secrets.get("ANTHROPIC_MODEL", "claude-haiku-5-5")
+            except Exception: model = "claude-haiku-5-5"
+            ai_text, err = fb.ask_ai(facts, role, api_key, model)
+            if ai_text: st.session_state["ai_text"][role] = ai_text
+            else: st.warning(err + " The standard briefing is shown instead.")
+    else:
+        st.info("The briefing below is written from the numbers by fixed rules. AI wording is off. To turn it on, add ANTHROPIC_API_KEY in the app's Secrets settings; this uses paid API credits, and on a public link anyone could trigger them, so keep it off for public demos.")
+    shown = st.session_state["ai_text"].get(role)
+    if shown:
+        st.subheader("AI-written version")
+        st.markdown(shown)
+        st.caption("Written by AI from the facts only, and checked so that every figure appears in the data.")
+        with st.expander("Standard briefing"): st.markdown(text)
+    else:
+        st.subheader("Standard briefing")
+        st.markdown(text)
+    st.download_button("Download briefing (text)", (shown or text).encode("utf-8"), "scict_briefing.txt", "text/plain")
+    with st.expander("Facts used for this briefing"): st.json(facts)
 
 # ---------------------------------------------------------------- Alert centre
 elif page == "Alert centre":
