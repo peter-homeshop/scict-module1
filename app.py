@@ -6,6 +6,9 @@ import scict_engine as eng
 import scict_views as vw
 import scict_forecast as fc
 import scict_briefing as fb
+import scict_mapping as mp
+import scict_store as sto
+import scict_auth as auth
 
 st.set_page_config(page_title="SCICT Inventory Intelligence", layout="wide")
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -14,6 +17,22 @@ SAMPLE = os.path.join(HERE, "SCICT_Module1_Synthetic_Data.xlsx")
 if "cfg" not in st.session_state: st.session_state["cfg"] = json.loads(json.dumps(eng.CFG))
 if "alert_status" not in st.session_state: st.session_state["alert_status"] = {}
 if "prov_matrix" not in st.session_state: st.session_state["prov_matrix"] = vw.provision_matrix_df(st.session_state["cfg"])
+store = sto.get_store(st)
+if "store_loaded" not in st.session_state:
+    st.session_state["store_loaded"] = True
+    try:
+        _s = store.load_settings()
+        if _s:
+            st.session_state["cfg"].update(_s[0])
+            if _s[1]: st.session_state["prov_matrix"] = pd.DataFrame(_s[1])
+        if store.persistent: st.session_state["alert_status"] = store.load_statuses()
+    except sto.StoreError as e: st.session_state["store_error"] = str(e)
+
+user = auth.require_login(st)
+
+def persist_settings():
+    try: store.save_settings(st.session_state["cfg"], st.session_state["prov_matrix"].to_dict("records"))
+    except sto.StoreError as e: st.warning("Settings could not be saved: " + str(e))
 
 @st.cache_data(show_spinner="Reading and checking the data...")
 def check(file_bytes):
@@ -32,20 +51,28 @@ def forecast(file_bytes, cfg_json):
 # ---------------------------------------------------------------- sidebar
 st.sidebar.title("SCICT")
 st.sidebar.caption("Supply Chain Intelligence and Control Tower. Module 1: Inventory Intelligence. Prototype on synthetic data.")
-page = st.sidebar.radio("View", ["Executive", "Planning", "Finance", "Daily briefing", "Alert centre", "Data quality", "Settings"])
-source = st.sidebar.radio("Data", ["Sample data", "Upload workbook"])
+st.sidebar.caption("Saved data: " + store.name)
+auth.sidebar_box(st, user)
+if st.session_state.get("store_error"): st.sidebar.warning("Database problem: " + st.session_state["store_error"])
+page = st.sidebar.radio("View", auth.allowed_pages(user))
+source = st.sidebar.radio("Data", ["Sample data", "Upload workbook", "Mapped data"])
+if page == "Map my data":
+    mp.render_page(st, eng)
+    st.stop()
 file_bytes = None
 if source == "Sample data":
     if os.path.exists(SAMPLE):
         with open(SAMPLE, "rb") as f: file_bytes = f.read()
     else:
         st.sidebar.warning("Sample file not found next to app.py. Upload a workbook instead.")
+elif source == "Mapped data":
+    file_bytes = st.session_state.get("mapped_bytes")
 else:
     up = st.sidebar.file_uploader("Workbook in the Module 1 template layout (.xlsx)", type=["xlsx"])
     if up is not None: file_bytes = up.getvalue()
 if file_bytes is None:
     st.title("SCICT Inventory Intelligence")
-    st.info("Choose the sample data or upload a workbook in the sidebar to begin.")
+    st.info("Choose the sample data, upload a workbook in the template layout, or open Map my data to load your own reports.")
     st.stop()
 
 sheets, issues, score = check(file_bytes)
@@ -189,6 +216,8 @@ elif page == "Finance":
     c[0].metric("Total provision", vw.money(pv.provision.sum()))
     c[1].metric("Stock value covered", vw.money(pv.stock_value.sum()))
     c[2].metric("Provision as % of owned stock", f"{100 * pv.provision.sum() / max(pv.stock_value.sum(), 1):.1f}%")
+    if auth.can(user, "settings") and st.button("Save this matrix"):
+        persist_settings(); st.success("Saved in: " + store.name + ".")
     st.dataframe(pv.groupby("inventory_class")[["stock_value", "provision"]].sum().round(0).reset_index(), hide_index=True)
     st.subheader("Largest provisions")
     st.dataframe(pv.sort_values("provision", ascending=False).head(15), hide_index=True)
@@ -199,7 +228,15 @@ elif page == "Finance":
 elif page == "Daily briefing":
     st.title("Daily briefing")
     role = st.selectbox("Briefing for", fb.ROLES)
-    facts = fb.build_facts(res, al, forecast(file_bytes, json.dumps(cfg)), role)
+    changes = None
+    try:
+        snaps = store.list_snapshots()
+        prev = snaps[pd.to_datetime(snaps.snapshot_date) < pd.to_datetime(k["Snapshot date"])] if len(snaps) else snaps
+        if len(prev):
+            pr = prev.iloc[0]; changes = fb.changes_facts(sto.compare_alerts(store.load_snapshot_alerts(pr.id), vw.add_keys(al)), vw.add_keys(al), pr.snapshot_date)
+    except sto.StoreError: changes = None
+    if changes is None: st.caption("No earlier saved snapshot to compare with. Save one on the History page after each upload to see what changed.")
+    facts = fb.build_facts(res, al, forecast(file_bytes, json.dumps(cfg)), role, changes)
     text = fb.template_text(facts)
     if "ai_text" not in st.session_state: st.session_state["ai_text"] = {}
     try: api_key = st.secrets.get("ANTHROPIC_API_KEY")
@@ -251,9 +288,48 @@ elif page == "Alert centre":
         ns = st.selectbox("Status", vw.STATUSES, index=vw.STATUSES.index(cur["status"]))
         nn = st.text_input("Note", cur["note"])
         if st.button("Save status"):
-            st.session_state["alert_status"][r.alert_key] = {"status": ns, "note": nn}
-            st.rerun()
-    st.caption("Statuses are kept for this browser session only in the prototype.")
+            try:
+                store.save_status(r.alert_key, ns, nn, user["name"])
+                st.session_state["alert_status"][r.alert_key] = {"status": ns, "note": nn}
+                st.rerun()
+            except sto.StoreError as e: st.error("Could not save: " + str(e))
+    st.caption("Statuses are saved in: " + store.name + ".")
+
+# ---------------------------------------------------------------- History
+elif page == "History":
+    st.title("History")
+    st.caption("Saved data: " + store.name + ("" if store.persistent else ". Nothing is kept after you close the page. Add the database settings to keep history."))
+    cur_alerts = vw.add_keys(al)
+    label = st.text_input("Label for this snapshot", "sample" if source == "Sample data" else "main")
+    if auth.can(user, "save_snapshot") and st.button("Save this snapshot to history"):
+        try:
+            store.save_snapshot(k["Snapshot date"], label, sto.kpi_dict(res["kpis"]), cur_alerts)
+            st.success(f"Saved the snapshot of {k['Snapshot date']} as {label}.")
+        except sto.StoreError as e: st.error(str(e))
+    try: snaps = store.list_snapshots()
+    except sto.StoreError as e: st.error(str(e)); snaps = pd.DataFrame()
+    if len(snaps) == 0:
+        st.info("No snapshots saved yet. After each upload, press the button above to keep that day's results.")
+    else:
+        tr = sto.kpi_trend(snaps)
+        st.subheader("Saved snapshots")
+        st.dataframe(tr.reset_index(), hide_index=True)
+        c1, c2 = st.columns(2)
+        with c1:
+            st.caption("Owned inventory value"); st.line_chart(tr[["Owned usable inventory value"]])
+        with c2:
+            st.caption("Critical and high alerts"); st.line_chart(tr[["Critical alerts", "High alerts"]])
+        st.subheader("What changed")
+        labels = [f"{r.snapshot_date} {r.label} (#{r.id})" for r in snaps.itertuples()]
+        pick = st.selectbox("Compare the current data with this saved snapshot", labels)
+        try:
+            cmpr = sto.compare_alerts(store.load_snapshot_alerts(snaps.iloc[labels.index(pick)].id), cur_alerts)
+            cc = cmpr["counts"]; c = st.columns(5)
+            c[0].metric("New", cc["new"]); c[1].metric("Worse", cc["worse"]); c[2].metric("Resolved", cc["resolved"]); c[3].metric("Better", cc["better"]); c[4].metric("Unchanged", cc["unchanged"])
+            base = ["severity", "type", "item_code", "description", "node_id", "value_at_risk"]
+            for title, key_, extra in [("New alerts", "new", []), ("Worse than before", "worse", ["was_severity", "was_value"]), ("Resolved since", "resolved", []), ("Better than before", "better", ["was_severity", "was_value"])]:
+                if len(cmpr[key_]): st.subheader(title); st.dataframe(cmpr[key_][base + extra].sort_values("value_at_risk", ascending=False), hide_index=True)
+        except sto.StoreError as e: st.error(str(e))
 
 # ---------------------------------------------------------------- Data quality
 elif page == "Data quality":
@@ -286,6 +362,6 @@ else:
     b1, b2 = st.columns(2)
     if b1.button("Apply settings"):
         cfg.update(stockout_p=sp, overstock_days=int(od), overstock_days_perishable=int(odp), dead_days=int(dd), spike_ratio=sr, rop_tolerance=rt, max_cover_days=int(mc), expiry_horizon=int(eh))
-        st.rerun()
+        persist_settings(); st.rerun()
     if b2.button("Reset to defaults"):
-        st.session_state["cfg"] = json.loads(json.dumps(eng.CFG)); st.rerun()
+        st.session_state["cfg"] = json.loads(json.dumps(eng.CFG)); persist_settings(); st.rerun()
